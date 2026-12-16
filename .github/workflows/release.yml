@@ -449,6 +449,8 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
 
+      # The installers download from the repository that publishes them (a
+      # fork's release installs the fork's toolchain).
       - name: Render install.sh
         if: runner.os == 'Linux'
         run: |
@@ -456,6 +458,7 @@ jobs:
           sed -e "s/@SDK_RELEASE@/$(ver_get llvm_mos_sdk.release)/" \
               -e "s/@SDK_SHA256@/$(ver_get llvm_mos_sdk.sha256)/" \
               -e "s/@RELEASE_TAG@/${{ steps.tag.outputs.tag }}/" \
+              -e "s|^repo=\"sbechet/rust-mos-sync\"\$|repo=\"$GITHUB_REPOSITORY\"|" \
               config/install.sh.in > "work/install-${{ matrix.channel }}.sh"
           chmod +x "work/install-${{ matrix.channel }}.sh"
 
@@ -466,6 +469,7 @@ jobs:
           sed -e "s/@SDK_RELEASE@/$(ver_get llvm_mos_sdk.release)/" \
               -e "s/@SDK_SHA256_WINDOWS@/$(ver_get llvm_mos_sdk.sha256_windows)/" \
               -e "s/@RELEASE_TAG@/${{ steps.tag.outputs.tag }}/" \
+              -e "s|\$repo = 'sbechet/rust-mos-sync'|\$repo = '$GITHUB_REPOSITORY'|" \
               config/install.ps1.in > "$WORK/install-${{ matrix.channel }}.ps1"
 
       - name: Checksum
