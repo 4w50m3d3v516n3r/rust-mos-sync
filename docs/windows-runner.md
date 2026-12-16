@@ -17,9 +17,11 @@ repository variable).
 - Pull requests always use `windows-2025`: code from forks never runs on the
   self-hosted machine. Pushes to `main`, manual dispatches and releases use it.
 - `WORK` and `CACHE` come from `MOS_BUILDER_ROOT` (the runner's `.env`) and
-  persist between runs: the LLVM install and the SDK are reused, `build.yml`
-  builds Rust incrementally. `release.yml` deletes the Rust build tree first
-  (keeping `build/cache`, the stage0 downloads), so releases build from scratch.
+  persist between runs: the LLVM install, the SDK and the stage0 downloads are
+  reused. Rust is still rebuilt almost entirely, because `apply.sh` re-applies
+  the patches and so rewrites the patched files (seen: stage 1 took 17 and
+  32 min on two runs of one 16-thread machine). `release.yml` also deletes the
+  Rust build tree first (keeping `build/cache`), so releases build from scratch.
 - `actions/setup-python` is skipped there; the machine's Python is used.
 - One runner runs one job at a time: the legs of a run queue up. A job waits up
   to 24 h for the runner to come online, then fails; unset `WINDOWS_RUNNER` when
