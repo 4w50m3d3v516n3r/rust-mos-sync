@@ -51,9 +51,15 @@ LLVM_MOS_SDK_URL="${LLVM_MOS_SDK_URL:-https://github.com/llvm-mos/llvm-mos-sdk.g
 LLVM_MOS_SDK_URL_RELEASES="${LLVM_MOS_SDK_URL_RELEASES:-https://github.com/llvm-mos/llvm-mos-sdk/releases}"
 
 # This repository on GitHub; LLVM installs are cached as assets of its
-# `llvm-cache` release (docs/git-and-distribution.md §2.3).
+# `llvm-cache` release (docs/git-and-distribution.md §2.3). LLVM_CACHE_URL
+# is a space-separated list, tried in order: in a fork's CI (GITHUB_REPOSITORY
+# set by GitHub Actions) the fork's own cache first, then this one's.
 GITHUB_REPO="${GITHUB_REPO:-sbechet/rust-mos-sync}"
-LLVM_CACHE_URL="${LLVM_CACHE_URL:-https://github.com/$GITHUB_REPO/releases/download/llvm-cache}"
+_llvm_cache_urls="https://github.com/$GITHUB_REPO/releases/download/llvm-cache"
+if [ -n "${GITHUB_REPOSITORY:-}" ] && [ "$GITHUB_REPOSITORY" != "$GITHUB_REPO" ]; then
+    _llvm_cache_urls="https://github.com/$GITHUB_REPOSITORY/releases/download/llvm-cache $_llvm_cache_urls"
+fi
+LLVM_CACHE_URL="${LLVM_CACHE_URL:-$_llvm_cache_urls}"
 
 # Parallelism: default to the number of cores; link jobs are kept low because
 # linking LLVM is memory bound.

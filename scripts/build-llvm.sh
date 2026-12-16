@@ -6,7 +6,8 @@
 # and prints that prefix. In order:
 #   1. local cache hit;
 #   2. download of llvm-<key>-<host>.tar.xz from $LLVM_CACHE_URL (the
-#      `llvm-cache` release of the GitHub repository);
+#      `llvm-cache` release of the GitHub repository; a space-separated
+#      list of base URLs is tried in order, see lib.sh);
 #   3. build of $WORK/llvm-project (branch `mos`, see apply.sh).
 # --key       only print the key.
 # --package   write $WORK/llvm-<key>-<host>.tar.xz from the local install and
@@ -79,18 +80,20 @@ if [ -f "$prefix/.complete" ]; then
 fi
 
 if [ "${LLVM_NO_DOWNLOAD:-0}" != 1 ] && command -v curl >/dev/null; then
-    log "trying $LLVM_CACHE_URL/$asset"
     mkdir -p "$CACHE/llvm"
-    if curl -sSfL --retry 3 -o "$CACHE/llvm/$asset" "$LLVM_CACHE_URL/$asset" 2>/dev/null; then
-        rm -rf "$prefix.tmp"; mkdir -p "$prefix.tmp"
-        tar "${TAR_LOCAL[@]}" -xJf "$CACHE/llvm/$asset" -C "$prefix.tmp"
-        rm -f "$CACHE/llvm/$asset"
-        [ -f "$prefix.tmp/.complete" ] || die "downloaded $asset is incomplete"
-        rm -rf "$prefix"; mv "$prefix.tmp" "$prefix"
-        log "LLVM downloaded into $prefix"
-        echo "$prefix"
-        exit 0
-    fi
+    for url in $LLVM_CACHE_URL; do
+        log "trying $url/$asset"
+        if curl -sSfL --retry 3 -o "$CACHE/llvm/$asset" "$url/$asset" 2>/dev/null; then
+            rm -rf "$prefix.tmp"; mkdir -p "$prefix.tmp"
+            tar "${TAR_LOCAL[@]}" -xJf "$CACHE/llvm/$asset" -C "$prefix.tmp"
+            rm -f "$CACHE/llvm/$asset"
+            [ -f "$prefix.tmp/.complete" ] || die "downloaded $asset is incomplete"
+            rm -rf "$prefix"; mv "$prefix.tmp" "$prefix"
+            log "LLVM downloaded into $prefix"
+            echo "$prefix"
+            exit 0
+        fi
+    done
     log "not in the LLVM cache release, building"
 fi
 
