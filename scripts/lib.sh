@@ -301,6 +301,47 @@ _llvm_cmake_configure_msvc() {
         >"$WORK/llvm-cmake.log" 2>&1 || { tail -40 "$WORK/llvm-cmake.log" >&2; die "cmake failed"; }
 }
 
+# mos_driver <sdk> <mos-target>
+# Full path (mixed form on Windows) of the llvm-mos SDK clang driver that
+# links <mos-target>, with its real extension: the target's platform is the
+# name between "mos-" and "-none" (mos-nes-nrom-none -> mos-nes-nrom-clang),
+# as in the target specs of patches/rust and docker/Dockerfile, except
+# mos-unknown-none -> mos-clang and mos-a2-none -> mos-apple2-clang.
+# The Windows SDK ships the platform drivers as .bat wrappers around
+# mos-clang.exe; it is tried after .exe. Dies if no such file exists.
+mos_driver() {
+    local sdk="$1" t="$2" platform d f
+    platform=${t#mos-}; platform=${platform%-none}
+    case "$platform" in
+        unknown) d=mos-clang ;;
+        a2) d=mos-apple2-clang ;;
+        *) d="mos-$platform-clang" ;;
+    esac
+    if [ "$IS_WINDOWS" = 1 ]; then
+        for f in "$sdk/bin/$d.exe" "$sdk/bin/$d.bat" "$sdk/bin/$d.cmd"; do
+            [ -f "$f" ] && { native_path "$f"; return 0; }
+        done
+    elif [ -x "$sdk/bin/$d" ]; then
+        echo "$sdk/bin/$d"; return 0
+    fi
+    die "no SDK driver $d for $t in $sdk/bin"
+}
+
+# mos_linker_env <sdk> <mos-target>...
+# Windows only (a no-op elsewhere): exports CARGO_TARGET_<TRIPLE>_LINKER=
+# <mos_driver> for each target. The linker name in the target specs has no
+# extension and rustc on Windows only appends .exe to a bare linker name, so
+# it cannot find the SDK's .bat platform drivers by itself.
+mos_linker_env() {
+    [ "$IS_WINDOWS" = 1 ] || return 0
+    local sdk="$1" t var driver; shift
+    for t in "$@"; do
+        var="CARGO_TARGET_$(tr 'a-z-' 'A-Z_' <<<"$t")_LINKER"
+        driver=$(mos_driver "$sdk" "$t") || exit "$EXIT_ERROR"
+        export "$var=$driver"
+    done
+}
+
 # Host triple as rustc names it.
 host_triple() {
     case "$(uname -s)-$(uname -m)" in

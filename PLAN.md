@@ -101,6 +101,9 @@ last_synced = "<sha>"         # last llvm-mos commit whose MOS-only changes were
 deferred = ["<sha>", ...]     # MOS commits that failed to apply; retried at next LLVM bump
 
 [llvm_mos_sdk]
+release = "vNN.N.N"           # prebuilt SDK release used for linking and mos-sim
+sha256 = "<sha256>"           # of llvm-mos-linux.tar.xz
+sha256_windows = "<sha256>"   # of llvm-mos-windows.7z (x86_64-pc-windows-msvc hosts)
 commit = "<sha>"
 
 [release]
