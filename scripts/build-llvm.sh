@@ -118,7 +118,10 @@ ninja -C "$build" -j "$JOBS" "${keep_going[@]}" install >"$WORK/llvm-build.log" 
 # only checked for. Non-fatal: test.sh already skips tier 1 if it's missing.
 ninja -C "$build" -j "$JOBS" FileCheck count not >>"$WORK/llvm-build.log" 2>&1 \
     || warn "could not build FileCheck/count/not, tier 1 (lit) will be skipped"
-[ -f "$build/bin/llvm-lit" ] || warn "$build/bin/llvm-lit not found, tier 1 (lit) will be skipped"
+# On Windows CMake writes it as llvm-lit.py, run through $PYTHON.
+lit="$build/bin/llvm-lit"
+if [ "$IS_WINDOWS" = 1 ]; then lit="$build/bin/llvm-lit.py"; fi
+[ -f "$lit" ] || warn "$lit not found, tier 1 (lit) will be skipped"
 printf '%s\n' "commit=$commit" "patches=$patches_hash" "$config" > "$prefix/.complete"
 log "LLVM installed in $prefix"
 echo "$prefix"

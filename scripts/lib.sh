@@ -225,6 +225,7 @@ llvm_cmake_configure() {
         return 0
     fi
     need cmake
+    if [ "$IS_WINDOWS" = 1 ]; then _llvm_cmake_configure_msvc "$src" "$build" "$prefix"; return; fi
     local targets="X86"
     case "$(uname -m)" in aarch64|arm64) targets="X86;AArch64" ;; esac
     local cc=cc cxx=c++ linker_flags=() launcher=()
@@ -246,6 +247,55 @@ llvm_cmake_configure() {
         -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_DOCS=OFF \
         -DLLVM_ENABLE_ASSERTIONS=OFF -DLLVM_ENABLE_ZLIB=ON -DLLVM_ENABLE_ZSTD=OFF \
         -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_TERMINFO=OFF -DLLVM_ENABLE_BINDINGS=OFF \
+        -DLLVM_PARALLEL_COMPILE_JOBS="$JOBS" -DLLVM_PARALLEL_LINK_JOBS="${LINK_JOBS:-1}" \
+        -DLLVM_VERSION_SUFFIX="-rust-mos" \
+        >"$WORK/llvm-cmake.log" 2>&1 || { tail -40 "$WORK/llvm-cmake.log" >&2; die "cmake failed"; }
+}
+
+# Windows (MSVC) variant of llvm_cmake_configure, mirroring what Rust's own
+# bootstrap does for *-pc-windows-msvc (src/bootstrap/src/core/build_steps/
+# llvm.rs): static LLVM libraries (it refuses a shared LLVM on Windows; the
+# dylib build is not supported with MSVC), the static CRT (rustc is always
+# built +crt-static on MSVC, and rustc_llvm links these libraries into it)
+# and no zlib. Same targets, projects, tests, utils and version suffix as on
+# Linux. Compiler: clang-cl + lld-link if both are on PATH and target
+# windows-msvc (never the llvm-mos SDK's clang), else cl + the link.exe next
+# to it (Git's /usr/bin/link.exe comes first on PATH). Full mixed-form paths.
+_llvm_cmake_configure_msvc() {
+    local src="$1" build="$2" prefix="$3"
+    local cc cxx linker launcher=() clang_cl lld_link cl
+    clang_cl=$(command -v clang-cl.exe 2>/dev/null || true)
+    lld_link=$(command -v lld-link.exe 2>/dev/null || true)
+    if [ -n "$clang_cl" ] && [ -n "$lld_link" ] \
+        && "$clang_cl" --version 2>/dev/null | grep -q 'Target: .*-windows-msvc'; then
+        cc=$(native_path "$clang_cl"); cxx=$cc; linker=$(native_path "$lld_link")
+    else
+        cl=$(command -v cl.exe) || die "cl.exe is not on PATH: start the build shell with scripts\\win-shell.cmd"
+        cc=$(native_path "$cl"); cxx=$cc; linker=$(native_path "$(dirname "$cl")/link.exe")
+        [ -f "$linker" ] || die "no link.exe next to $cc"
+    fi
+    # Never ccache on Windows.
+    if command -v sccache >/dev/null; then
+        launcher=(-DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache)
+    fi
+    log "configuring LLVM ($build, MSVC: $cc, targets X86;MOS, projects '${LLVM_PROJECTS-}')"
+    cmake -S "$src/llvm" -B "$build" -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="$prefix" \
+        -DCMAKE_C_COMPILER="$cc" -DCMAKE_CXX_COMPILER="$cxx" \
+        -DCMAKE_LINKER="$linker" \
+        -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded \
+        -DPython3_EXECUTABLE="$(native_path "$(command -v "$PYTHON")")" \
+        "${launcher[@]}" \
+        -DLLVM_TARGETS_TO_BUILD=X86 \
+        -DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD=MOS \
+        -DLLVM_ENABLE_PROJECTS="${LLVM_PROJECTS-}" \
+        -DLLVM_BUILD_LLVM_DYLIB=OFF -DLLVM_LINK_LLVM_DYLIB=OFF \
+        -DLLVM_INSTALL_UTILS=ON -DLLVM_INCLUDE_TESTS=ON \
+        -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_DOCS=OFF \
+        -DLLVM_ENABLE_ASSERTIONS=OFF -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF \
+        -DLLVM_ENABLE_LIBXML2=OFF -DLLVM_ENABLE_TERMINFO=OFF -DLLVM_ENABLE_BINDINGS=OFF \
+        -DLLVM_LIT_TOOLS_DIR="$(native_path /usr/bin)" \
         -DLLVM_PARALLEL_COMPILE_JOBS="$JOBS" -DLLVM_PARALLEL_LINK_JOBS="${LINK_JOBS:-1}" \
         -DLLVM_VERSION_SUFFIX="-rust-mos" \
         >"$WORK/llvm-cmake.log" 2>&1 || { tail -40 "$WORK/llvm-cmake.log" >&2; die "cmake failed"; }
