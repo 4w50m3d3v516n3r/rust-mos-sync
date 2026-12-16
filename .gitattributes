@@ -7,3 +7,5 @@
 *.patch -text
 # Compared byte-for-byte with mos-sim output by scripts/test.sh.
 tests/programs/**/expected.* -text
+# cmd.exe mis-parses labels and `for /f` in LF-only batch files.
+*.cmd text eol=crlf
