@@ -11,7 +11,7 @@
 # Cargo is the one on PATH (vanilla, PLAN.md §3.3) unless CARGO is set.
 # Summary in $WORK/test-report.txt; exit 3 if any test failed.
 . "$(dirname "$0")/lib.sh"
-need python3
+need_python
 
 host=$(host_triple)
 toolchain=""
@@ -32,7 +32,7 @@ if [ "$needs_rustc" = 1 ]; then
 fi
 
 sdk=$("$ROOT/scripts/build-sdk.sh")
-export PATH="$sdk/bin:$PATH"
+export PATH="$(unix_path "$sdk/bin"):$PATH"
 [ "$needs_rustc" = 0 ] || export RUSTC="$toolchain/bin/rustc"
 CARGO="${CARGO:-cargo}"
 SIZE_THRESHOLD="${SIZE_THRESHOLD:-5}"
@@ -112,7 +112,7 @@ build_programs() {
 }
 
 programs() {
-    python3 -c 'import tomllib,sys; print("\n".join(tomllib.load(open(sys.argv[1],"rb"))["workspace"]["members"]))' \
+    "$PYTHON" -c 'import tomllib,sys; sys.stdout.reconfigure(newline="\n"); print("\n".join(tomllib.load(open(sys.argv[1],"rb"))["workspace"]["members"]))' \
         "$ROOT/tests/programs/Cargo.toml"
 }
 
@@ -160,12 +160,13 @@ tier_size() {
     done
     [ ${#sizes[@]} -eq 0 ] && { skip "size: no program could be measured"; return; }
     local rc=0
-    python3 - "$baseline" "$SIZE_THRESHOLD" "$WORK/size-current.json" "${sizes[@]}" >"$WORK/size.txt" <<'PY' || rc=$?
+    "$PYTHON" - "$baseline" "$SIZE_THRESHOLD" "$WORK/size-current.json" "${sizes[@]}" >"$WORK/size.txt" <<'PY' || rc=$?
 import json, os, sys
+sys.stdout.reconfigure(encoding="utf-8", newline="\n")  # no \r\n on Windows
 baseline_path, threshold, current_path, *pairs = sys.argv[1:]
 cur = {k: int(v) for k, v in (p.split("=", 1) for p in pairs)}
-json.dump(cur, open(current_path, "w"), indent=2, sort_keys=True)
-base = json.load(open(baseline_path)) if os.path.exists(baseline_path) else {}
+json.dump(cur, open(current_path, "w", encoding="utf-8", newline="\n"), indent=2, sort_keys=True)
+base = json.load(open(baseline_path, encoding="utf-8")) if os.path.exists(baseline_path) else {}
 bad = 0
 for name, size in sorted(cur.items()):
     if name not in base:

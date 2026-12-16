@@ -32,6 +32,6 @@ fi
 [ -x "$stage_dir/bin/cargo" ] || die "cargo missing from $stage_dir/bin and $tools_bin"
 
 out="$WORK/rust-mos-$channel-$host.tar.xz"
-tar -C "$stage_dir" -cJf "$out" .
+tar "${TAR_LOCAL[@]}" -C "$stage_dir" -cJf "$out" .
 log "toolchain packaged: $out ($(du -h "$out" | cut -f1))"
 echo "$out"

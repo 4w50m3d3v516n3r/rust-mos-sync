@@ -12,7 +12,7 @@
 #   STAGE        default 2 (what x.py dist ships); 1 halves the build time
 #                for local iteration.
 . "$(dirname "$0")/lib.sh"
-need python3
+need_python
 
 channel="${1:-stable}"
 src="$WORK/rust"
@@ -34,11 +34,11 @@ log "MOS targets: $MOS_TARGETS"
 rustc_channel=$channel
 [ "$channel" = beta ] && rustc_channel=beta
 
-python3 - "$ROOT/config/bootstrap.toml.in" "$src/bootstrap.toml" \
+"$PYTHON" - "$ROOT/config/bootstrap.toml.in" "$src/bootstrap.toml" \
     "$host" "$rustc_channel" "$llvm/bin/llvm-config" "$sdk" "$JOBS" $MOS_TARGETS <<'PY'
 import sys
 tmpl, out, host, channel, llvm_config, sdk, jobs, *targets = sys.argv[1:]
-text = open(tmpl).read()
+text = open(tmpl, encoding="utf-8").read()
 for k, v in {"@HOST@": host, "@CHANNEL@": channel, "@LLVM_CONFIG@": llvm_config,
              "@SDK@": sdk, "@JOBS@": jobs,
              "@OMIT_GIT_HASH@": "true" if channel == "beta" else "false",
@@ -54,10 +54,10 @@ for t in targets:
              f'ranlib = "{sdk}/bin/llvm-ranlib"\n'
              f'linker = "{sdk}/bin/{driver}"\n'
              f'no-std = true\n')
-open(out, "w").write(text)
+open(out, "w", encoding="utf-8", newline="\n").write(text)
 PY
 
-export PATH="$sdk/bin:$PATH"
+export PATH="$(unix_path "$sdk/bin"):$PATH"
 cd "$src"
 # bootstrap's --target takes one comma-separated list, not a repeated flag
 # (clap: "the argument '--target <TARGET>' cannot be used multiple times").

@@ -23,7 +23,7 @@
 #   LLVM_KEEP_GOING  set to 1 to let ninja report every failing file
 #   JOBS             compile jobs (default: nproc); LINK_JOBS default 1
 . "$(dirname "$0")/lib.sh"
-need python3 sha256sum
+need_python; need sha256sum
 
 mode=build
 case "${1:-}" in
@@ -83,7 +83,7 @@ if [ "${LLVM_NO_DOWNLOAD:-0}" != 1 ] && command -v curl >/dev/null; then
     mkdir -p "$CACHE/llvm"
     if curl -sSfL --retry 3 -o "$CACHE/llvm/$asset" "$LLVM_CACHE_URL/$asset" 2>/dev/null; then
         rm -rf "$prefix.tmp"; mkdir -p "$prefix.tmp"
-        tar -xJf "$CACHE/llvm/$asset" -C "$prefix.tmp"
+        tar "${TAR_LOCAL[@]}" -xJf "$CACHE/llvm/$asset" -C "$prefix.tmp"
         rm -f "$CACHE/llvm/$asset"
         [ -f "$prefix.tmp/.complete" ] || die "downloaded $asset is incomplete"
         rm -rf "$prefix"; mv "$prefix.tmp" "$prefix"

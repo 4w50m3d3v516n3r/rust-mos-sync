@@ -4,10 +4,38 @@
 
 set -euo pipefail
 
+# Windows host: Git for Windows' bash (MINGW64) with MSVC, entered through
+# scripts/win-shell.cmd. Native programs (git, cmake, python, rustc, cargo)
+# cannot resolve MSYS paths such as /e/src/..., so every path this library
+# hands out is in mixed form (E:/src/...): both bash and native programs
+# understand it, and it never contains backslashes.
+case "$(uname -s)" in
+    MINGW*|MSYS*) IS_WINDOWS=1; EXE=.exe ;;
+    *) IS_WINDOWS=0; EXE= ;;
+esac
+
+# native_path <path>: the form native programs take (E:/x on Windows).
+# unix_path <path>: the form for PATH entries (/e/x on Windows; a mixed path
+# would be split at its drive colon).
+# Both are the identity on other hosts.
+native_path() { if [ "$IS_WINDOWS" = 1 ]; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
+unix_path()   { if [ "$IS_WINDOWS" = 1 ]; then cygpath -u "$1"; else printf '%s\n' "$1"; fi; }
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="${WORK:-$ROOT/work}"
 CACHE="${CACHE:-$ROOT/cache}"
 VERSIONS="${VERSIONS:-$ROOT/versions.toml}"
+if [ "$IS_WINDOWS" = 1 ]; then
+    ROOT=$(native_path "$ROOT")
+    WORK=$(native_path "$WORK")
+    CACHE=$(native_path "$CACHE")
+    VERSIONS=$(native_path "$VERSIONS")
+fi
+
+# GNU tar reads an archive name with a colon (E:/x.tar) as host:file and
+# tries rsh; on Windows every `tar -f <path>` needs --force-local.
+TAR_LOCAL=()
+if [ "$IS_WINDOWS" = 1 ]; then TAR_LOCAL=(--force-local); fi
 
 # Exit codes (PLAN.md §6)
 EXIT_OK=0
@@ -29,7 +57,7 @@ LLVM_CACHE_URL="${LLVM_CACHE_URL:-https://github.com/$GITHUB_REPO/releases/downl
 
 # Parallelism: default to the number of cores; link jobs are kept low because
 # linking LLVM is memory bound.
-JOBS="${JOBS:-$(nproc)}"
+JOBS="${JOBS:-$(nproc 2>/dev/null || echo "${NUMBER_OF_PROCESSORS:-4}")}"
 
 _ts() { date -u +%H:%M:%S; }
 log()  { printf '[%s] %s\n' "$(_ts)" "$*" >&2; }
@@ -42,6 +70,37 @@ need() {
         command -v "$t" >/dev/null 2>&1 || die "missing required tool: $t"
     done
 }
+
+# PYTHON: one executable path or command name of a Python >= 3.11 (tomllib).
+# The first of python3, python, `py -3` that can import tomllib; `py -3` is
+# resolved to its interpreter so "$PYTHON" stays a single word. On Windows
+# python3 is often the Microsoft Store stub, which fails this test. Exported,
+# so scripts run from scripts resolve it once. Empty if none: need_python dies.
+if [ -z "${PYTHON:-}" ]; then
+    for _py in python3 python; do
+        if "$_py" -c "import tomllib" >/dev/null 2>&1; then PYTHON=$_py; break; fi
+    done
+    if [ -z "${PYTHON:-}" ] && py -3 -c "import tomllib" >/dev/null 2>&1; then
+        PYTHON=$(py -3 -c "import sys; print(sys.executable)" | tr -d '\r')
+    fi
+    unset _py
+fi
+export PYTHON="${PYTHON:-}"
+need_python() {
+    [ -n "$PYTHON" ] || die "no Python >= 3.11 found (tried python3, python, py -3; each must 'import tomllib'). Install one or set PYTHON."
+}
+
+# Windows: refuse to run outside the shell scripts/win-shell.cmd sets up.
+win_sanity() {
+    command -v cl.exe >/dev/null 2>&1 \
+        || die "cl.exe is not on PATH: start the build shell with scripts\\win-shell.cmd"
+    local t
+    for t in find sort tar timeout; do
+        [ "$(command -v "$t")" = "/usr/bin/$t" ] \
+            || die "'$t' resolves to $(command -v "$t" || echo nothing), not /usr/bin/$t: start the build shell with scripts\\win-shell.cmd"
+    done
+}
+if [ "$IS_WINDOWS" = 1 ]; then win_sanity; fi
 
 # llvm_version_of_branch <rustc/NN.N-date>  ->  NN.N
 llvm_version_of_branch() { sed -n 's#^rustc/\([0-9]*\.[0-9]*\)-.*#\1#p' <<<"$1"; }
@@ -83,8 +142,10 @@ rust_series_dir() {
 # ver_get <dotted.key>        e.g. ver_get rust.stable.tag
 # Prints the value; arrays are printed one element per line. Empty if unset.
 ver_get() {
-    python3 - "$VERSIONS" "$1" <<'PY'
+    need_python
+    "$PYTHON" - "$VERSIONS" "$1" <<'PY'
 import sys, tomllib
+sys.stdout.reconfigure(encoding="utf-8", newline="\n")  # no \r\n on Windows
 path, key = sys.argv[1], sys.argv[2]
 with open(path, "rb") as f:
     node = tomllib.load(f)
@@ -106,7 +167,8 @@ PY
 # [section]; the key is added to the section if missing. Comments are kept.
 # For arrays pass a TOML literal and prefix it with "raw:", e.g. raw:["a","b"].
 ver_set() {
-    python3 - "$VERSIONS" "$1" "$2" <<'PY'
+    need_python
+    "$PYTHON" - "$VERSIONS" "$1" "$2" <<'PY'
 import re, sys
 path, key, value = sys.argv[1], sys.argv[2], sys.argv[3]
 section, name = key.rsplit(".", 1)
@@ -116,7 +178,7 @@ elif re.fullmatch(r"-?\d+", value):
     literal = value
 else:
     literal = '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
-lines = open(path).read().split("\n")
+lines = open(path, encoding="utf-8").read().split("\n")
 header = f"[{section}]"
 try:
     start = next(i for i, l in enumerate(lines) if l.strip() == header)
@@ -134,7 +196,7 @@ else:
     while ins > start + 1 and lines[ins - 1].strip() == "":
         ins -= 1
     lines.insert(ins, f"{name} = {literal}")
-open(path, "w").write("\n".join(lines))
+open(path, "w", encoding="utf-8", newline="\n").write("\n".join(lines))
 PY
 }
 
@@ -195,6 +257,7 @@ host_triple() {
         Linux-x86_64)  echo x86_64-unknown-linux-gnu ;;
         Linux-aarch64) echo aarch64-unknown-linux-gnu ;;
         Darwin-arm64)  echo aarch64-apple-darwin ;;
+        MINGW*-x86_64|MSYS*-x86_64) echo x86_64-pc-windows-msvc ;;
         *) die "unsupported host $(uname -s)-$(uname -m)" ;;
     esac
 }
