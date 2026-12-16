@@ -130,7 +130,8 @@ later.)
   `~/.cargo/config.toml`.
 - MOS targets ship only `core`, `alloc` and `compiler_builtins` (PLAN.md §3.2).
 - Hosts: `x86_64-unknown-linux-gnu`, and `x86_64-pc-windows-msvc` (built
-  and tested locally 2026-12-16; release CI for it is not wired yet). Later
+  and tested locally 2026-12-16; `build.yml`/`release.yml` build it on
+  `windows-2025` next to Linux). Later
   (Phase 7): further hosts, rustup channel
   manifests served from the releases so that
   `RUSTUP_DIST_SERVER=… rustup toolchain install` works directly.
