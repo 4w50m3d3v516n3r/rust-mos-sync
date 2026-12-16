@@ -112,7 +112,10 @@ jobs:
           - host: x86_64-pc-windows-msvc
             os: windows-2025
       fail-fast: false
-    runs-on: ${{ matrix.os }}
+    # Windows legs go to the self-hosted runner (docs/windows-runner.md) when
+    # the repository variable WINDOWS_RUNNER holds its labels as JSON - never
+    # for pull requests, so fork code does not run on that machine.
+    runs-on: ${{ matrix.os == 'windows-2025' && github.event_name != 'pull_request' && vars.WINDOWS_RUNNER && fromJSON(vars.WINDOWS_RUNNER) || matrix.os }}
     timeout-minutes: 350
     # Git Bash on Windows. On Linux `bash` only adds --noprofile --norc and
     # pipefail to the default `bash -e`; no step here depends on either.
@@ -131,14 +134,14 @@ jobs:
       # Windows: same setup as build.yml (Python >= 3.11, MSVC environment
       # through GITHUB_ENV, WORK/CACHE on the drive with the most space).
       - name: Python (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - name: MSVC environment (Windows)
         if: runner.os == 'Windows'
-        shell: pwsh
+        shell: powershell
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $env:Path = "$(Split-Path $vswhere);$env:Path"   # vcvars64.bat runs vswhere too
@@ -148,19 +151,28 @@ jobs:
           Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
           cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
             if ($_ -match '^([^=]+)=(.*)$' -and $before[$Matches[1]] -ne $Matches[2]) {
-              "$($Matches[1])=$($Matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+              # UTF-8 without BOM (Out-File in Windows PowerShell writes one).
+              [IO.File]::AppendAllText($env:GITHUB_ENV, "$($Matches[1])=$($Matches[2])`n")
             }
           }
 
       - name: Work directories (Windows)
         if: runner.os == 'Windows'
-        shell: pwsh
+        shell: powershell
         run: |
-          $d = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free } |
-            Sort-Object Free -Descending | Select-Object -First 1
-          Write-Host "WORK and CACHE on $($d.Name): ($([math]::Floor($d.Free / 1GB)) GB free)"
-          "WORK=$($d.Name):/rms/work", "CACHE=$($d.Name):/rms/cache", "SCCACHE_DIR=$env:RUNNER_TEMP\sccache" |
-            Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          # MOS_BUILDER_ROOT comes from a self-hosted runner's .env: WORK and
+          # CACHE persist there between runs (docs/windows-runner.md). Else the
+          # drive with the most free space; short paths for the Rust tree.
+          if ($env:MOS_BUILDER_ROOT) {
+            $root = $env:MOS_BUILDER_ROOT -replace '\\', '/'
+          } else {
+            $d = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free } |
+              Sort-Object Free -Descending | Select-Object -First 1
+            $root = "$($d.Name):/rms"
+            Write-Host "drive $($d.Name): ($([math]::Floor($d.Free / 1GB)) GB free)"
+          }
+          Write-Host "WORK and CACHE under $root"
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "WORK=$root/work`nCACHE=$root/cache`nSCCACHE_DIR=$env:RUNNER_TEMP\sccache`n")
 
       - name: Cache key
         id: key
@@ -310,7 +322,10 @@ jobs:
           - host: x86_64-pc-windows-msvc
             os: windows-2025
       fail-fast: false
-    runs-on: ${{ matrix.os }}
+    # Windows legs go to the self-hosted runner (docs/windows-runner.md) when
+    # the repository variable WINDOWS_RUNNER holds its labels as JSON - never
+    # for pull requests, so fork code does not run on that machine.
+    runs-on: ${{ matrix.os == 'windows-2025' && github.event_name != 'pull_request' && vars.WINDOWS_RUNNER && fromJSON(vars.WINDOWS_RUNNER) || matrix.os }}
     timeout-minutes: 350
     defaults:
       run:
@@ -325,14 +340,14 @@ jobs:
           git checkout FETCH_HEAD -- versions.toml
 
       - name: Python (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && runner.environment == 'github-hosted'
         uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
       - name: MSVC environment (Windows)
         if: runner.os == 'Windows'
-        shell: pwsh
+        shell: powershell
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $env:Path = "$(Split-Path $vswhere);$env:Path"   # vcvars64.bat runs vswhere too
@@ -342,19 +357,28 @@ jobs:
           Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
           cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
             if ($_ -match '^([^=]+)=(.*)$' -and $before[$Matches[1]] -ne $Matches[2]) {
-              "$($Matches[1])=$($Matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+              # UTF-8 without BOM (Out-File in Windows PowerShell writes one).
+              [IO.File]::AppendAllText($env:GITHUB_ENV, "$($Matches[1])=$($Matches[2])`n")
             }
           }
 
       - name: Work directories (Windows)
         if: runner.os == 'Windows'
-        shell: pwsh
+        shell: powershell
         run: |
-          $d = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free } |
-            Sort-Object Free -Descending | Select-Object -First 1
-          Write-Host "WORK and CACHE on $($d.Name): ($([math]::Floor($d.Free / 1GB)) GB free)"
-          "WORK=$($d.Name):/rms/work", "CACHE=$($d.Name):/rms/cache" |
-            Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          # MOS_BUILDER_ROOT comes from a self-hosted runner's .env: WORK and
+          # CACHE persist there between runs (docs/windows-runner.md). Else the
+          # drive with the most free space; short paths for the Rust tree.
+          if ($env:MOS_BUILDER_ROOT) {
+            $root = $env:MOS_BUILDER_ROOT -replace '\\', '/'
+          } else {
+            $d = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free } |
+              Sort-Object Free -Descending | Select-Object -First 1
+            $root = "$($d.Name):/rms"
+            Write-Host "drive $($d.Name): ($([math]::Floor($d.Free / 1GB)) GB free)"
+          }
+          Write-Host "WORK and CACHE under $root"
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "WORK=$root/work`nCACHE=$root/cache`n")
 
       - name: Free disk space
         if: runner.os == 'Linux'
@@ -381,6 +405,16 @@ jobs:
         run: |
           scripts/fetch.sh rust "${{ matrix.channel }}"
           scripts/apply.sh rust "base-${{ matrix.channel }}"
+
+      # The self-hosted runner keeps WORK between runs: a release starts from
+      # a fresh Rust build tree (build/cache, the stage0 downloads, stays).
+      # rm -rf removes the tree's junctions into the source, not their targets.
+      - name: Fresh Rust build tree (self-hosted)
+        if: runner.environment == 'self-hosted'
+        run: |
+          . scripts/lib.sh
+          [ ! -d "$WORK/rust/build" ] ||
+            find "$WORK/rust/build" -mindepth 1 -maxdepth 1 ! -name cache -exec rm -rf {} +
 
       - name: Build rustc and the MOS libraries
         run: scripts/build-rust.sh "${{ matrix.channel }}"
