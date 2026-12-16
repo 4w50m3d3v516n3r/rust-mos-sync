@@ -32,16 +32,20 @@ fi
 [ -x "$stage_dir/bin/cargo$EXE" ] || die "cargo$EXE missing from $stage_dir/bin and $tools_bin"
 
 out="$WORK/rust-mos-$channel-$host.tar.xz"
-# Windows: without bootstrap's junctions to this machine's source tree
-# (lib.sh win_links); extracting them would need symlink privileges. In place
-# of lib/rustlib/src/rust, the library sources themselves (rust-src), which
-# cargo -Z build-std and rust-analyzer read.
+# Bootstrap links lib/rustlib/{src,rustc-src}/rust in the stage sysroot to
+# this machine's source tree, a path that does not exist where the tarball is
+# installed (on Windows NTFS junctions, lib.sh win_links, whose extraction
+# would also need symlink privileges). Leave those links out, and ship the
+# library sources themselves (rust-src) in place of the first: cargo
+# -Z build-std and rust-analyzer read them.
+[ -f "$WORK/rust/library/core/src/lib.rs" ] || die "$WORK/rust/library missing; run fetch.sh and apply.sh"
 if [ "$IS_WINDOWS" = 1 ]; then
-    [ -f "$WORK/rust/library/core/src/lib.rs" ] || die "$WORK/rust/library missing; run fetch.sh and apply.sh"
     tar "${TAR_LOCAL[@]}" --exclude-from=<(win_links "$stage_dir") -C "$stage_dir" -cJf "$out" . \
         --transform 's,^library,lib/rustlib/src/rust/library,' -C "$WORK/rust" library
 else
-    tar -C "$stage_dir" -cJf "$out" .
+    tar --exclude=./lib/rustlib/src/rust --exclude=./lib/rustlib/rustc-src/rust \
+        -C "$stage_dir" -cJf "$out" . \
+        --transform 's,^library,lib/rustlib/src/rust/library,' -C "$WORK/rust" library
 fi
 log "toolchain packaged: $out ($(du -h "$out" | cut -f1))"
 echo "$out"
