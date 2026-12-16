@@ -33,9 +33,13 @@ fi
 
 out="$WORK/rust-mos-$channel-$host.tar.xz"
 # Windows: without bootstrap's junctions to this machine's source tree
-# (lib.sh win_links); extracting them would need symlink privileges.
+# (lib.sh win_links); extracting them would need symlink privileges. In place
+# of lib/rustlib/src/rust, the library sources themselves (rust-src), which
+# cargo -Z build-std and rust-analyzer read.
 if [ "$IS_WINDOWS" = 1 ]; then
-    tar "${TAR_LOCAL[@]}" --exclude-from=<(win_links "$stage_dir") -C "$stage_dir" -cJf "$out" .
+    [ -f "$WORK/rust/library/core/src/lib.rs" ] || die "$WORK/rust/library missing; run fetch.sh and apply.sh"
+    tar "${TAR_LOCAL[@]}" --exclude-from=<(win_links "$stage_dir") -C "$stage_dir" -cJf "$out" . \
+        --transform 's,^library,lib/rustlib/src/rust/library,' -C "$WORK/rust" library
 else
     tar -C "$stage_dir" -cJf "$out" .
 fi
