@@ -54,15 +54,23 @@ $token = gh api -X POST repos/<owner>/<repo>/actions/runners/registration-token 
     --name "$env:COMPUTERNAME-mos-builder" --labels mos-builder --work _work
 ```
 
-3. **`bash` must be Git Bash.** GitHub documents that `shell: bash` on Windows
-   runs the bash of Git for Windows. On a machine with WSL, the first `bash`
-   on `PATH` is `C:\Windows\System32\bash.exe`. If jobs end up in WSL (the
-   scripts see Linux instead of `MINGW64`, `/mnt/c/...` paths in the log), put
-   `C:\Program Files\Git\bin;` at the start of the runner's `PATH` (the file
-   `.path` next to `config.cmd`) and restart the runner.
-4. **Work root.** Create the file `.env` next to `config.cmd` with the line
-   `MOS_BUILDER_ROOT=E:\rms\ci`. Keep it apart from any directory you build in
-   by hand.
+3. **`bash` must be Git Bash.** The runner runs the first `bash` on its
+   `PATH` for `shell: bash`. On GitHub's images that is Git Bash; on a machine
+   with WSL it is `C:\Windows\System32\bash.exe`, and every bash step fails
+   at once (seen on runner 2.339.0). The runner applies each `KEY=value` line
+   of the file `.env` next to `config.cmd` to its own environment, which the
+   jobs inherit, so give it a `PATH` with Git Bash first (it does not read a
+   `.path` file on Windows):
+
+   ```powershell
+   $p = 'C:\Program Files\Git\bin;' + [Environment]::GetEnvironmentVariable('Path','Machine') +
+        ';' + [Environment]::GetEnvironmentVariable('Path','User')
+   [IO.File]::WriteAllText("$PWD\.env", "MOS_BUILDER_ROOT=E:\rms\ci`nPATH=$p`n")
+   ```
+
+4. **Work root.** `MOS_BUILDER_ROOT` in the same `.env` (above): where `WORK`
+   and `CACHE` live. Keep it apart from any directory you build in by hand.
+   Restart the runner after changing `.env`.
 5. **Start it.** Either `.\run.cmd` in a console that stays open, or as a
    Windows service from an elevated PowerShell:
    add `--runasservice --windowslogonaccount <DOMAIN\user> --windowslogonpassword <password>`
