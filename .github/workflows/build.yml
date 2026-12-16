@@ -124,11 +124,15 @@ jobs:
           asset="llvm-$key-${{ matrix.host }}.tar.xz"
           echo "key=$key" >> "$GITHUB_OUTPUT"
           echo "asset=$asset" >> "$GITHUB_OUTPUT"
-          if curl -sfIL -o /dev/null "https://github.com/$GITHUB_REPOSITORY/releases/download/llvm-cache/$asset"; then
-            echo "cached=true" >> "$GITHUB_OUTPUT"; echo "LLVM $key already in llvm-cache"
-          else
-            echo "cached=false" >> "$GITHUB_OUTPUT"; echo "LLVM $key must be built"
-          fi
+          # Every llvm-cache build-llvm.sh downloads from (lib.sh: in a fork,
+          # its own and then upstream's), so a fork does not rebuild an LLVM
+          # upstream already has.
+          cached=false
+          for url in $(. scripts/lib.sh && echo "$LLVM_CACHE_URL"); do
+            if curl -sfIL -o /dev/null "$url/$asset"; then cached=true; echo "LLVM $key already in $url"; break; fi
+          done
+          echo "cached=$cached" >> "$GITHUB_OUTPUT"
+          [ "$cached" = true ] || echo "LLVM $key must be built"
 
       - name: Free disk space
         if: steps.key.outputs.cached != 'true' && runner.os == 'Linux'
@@ -146,9 +150,11 @@ jobs:
           key: ccache-llvm-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ccache-llvm-
 
-      # Windows: sccache (lib.sh never uses ccache there), pinned release.
+      # Windows on GitHub-hosted runners: sccache (lib.sh never uses ccache
+      # there), pinned release. A self-hosted runner keeps $WORK/llvm-build, so
+      # ninja rebuilds incrementally without it.
       - name: Install sccache (Windows)
-        if: steps.key.outputs.cached != 'true' && runner.os == 'Windows'
+        if: steps.key.outputs.cached != 'true' && runner.os == 'Windows' && runner.environment == 'github-hosted'
         env:
           SCCACHE_VERSION: v0.21.0
           SCCACHE_SHA256: 70c0123db19dca4599c572908846b974c4e1a24525e34a311ce2c6476504ca22
@@ -162,7 +168,7 @@ jobs:
           cygpath -w "$PWD/$f" >> "$GITHUB_PATH"
 
       - name: Restore sccache (Windows)
-        if: steps.key.outputs.cached != 'true' && runner.os == 'Windows'
+        if: steps.key.outputs.cached != 'true' && runner.os == 'Windows' && runner.environment == 'github-hosted'
         uses: actions/cache/restore@v5
         with:
           path: ${{ env.SCCACHE_DIR }}
@@ -194,13 +200,13 @@ jobs:
           key: ccache-llvm-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Stop sccache (Windows)
-        if: always() && steps.key.outputs.cached != 'true' && runner.os == 'Windows'
+        if: always() && steps.key.outputs.cached != 'true' && runner.os == 'Windows' && runner.environment == 'github-hosted'
         run: |
           sccache --show-stats || true
           sccache --stop-server || true
 
       - name: Save sccache (Windows)
-        if: always() && steps.key.outputs.cached != 'true' && runner.os == 'Windows'
+        if: always() && steps.key.outputs.cached != 'true' && runner.os == 'Windows' && runner.environment == 'github-hosted'
         uses: actions/cache/save@v5
         with:
           path: ${{ env.SCCACHE_DIR }}
