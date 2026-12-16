@@ -100,7 +100,19 @@ win_sanity() {
             || die "'$t' resolves to $(command -v "$t" || echo nothing), not /usr/bin/$t: start the build shell with scripts\\win-shell.cmd"
     done
 }
-if [ "$IS_WINDOWS" = 1 ]; then win_sanity; fi
+if [ "$IS_WINDOWS" = 1 ]; then
+    win_sanity
+    # Git's /usr/bin/link.exe (coreutils) precedes MSVC's on the login PATH,
+    # and rustc/cc-rs (find-msvc-tools) take the first link.exe on PATH when
+    # VCINSTALLDIR is set: put the MSVC bin directory (cl.exe, link.exe) first.
+    _msvc_bin=$(dirname "$(command -v cl.exe)")
+    case ":$PATH:" in
+        ":$_msvc_bin:"*) ;;
+        *) PATH="$_msvc_bin:$PATH" ;;
+    esac
+    export PATH
+    unset _msvc_bin
+fi
 
 # llvm_version_of_branch <rustc/NN.N-date>  ->  NN.N
 llvm_version_of_branch() { sed -n 's#^rustc/\([0-9]*\.[0-9]*\)-.*#\1#p' <<<"$1"; }
@@ -299,6 +311,17 @@ _llvm_cmake_configure_msvc() {
         -DLLVM_PARALLEL_COMPILE_JOBS="$JOBS" -DLLVM_PARALLEL_LINK_JOBS="${LINK_JOBS:-1}" \
         -DLLVM_VERSION_SUFFIX="-rust-mos" \
         >"$WORK/llvm-cmake.log" 2>&1 || { tail -40 "$WORK/llvm-cmake.log" >&2; die "cmake failed"; }
+}
+
+# win_links <dir>: on Windows, the links (NTFS junctions/symlinks) under
+# <dir>, one ./relative path per line, for tar --exclude-from; nothing
+# elsewhere. Bootstrap links lib/rustlib/{src,rustc-src}/rust in a stage
+# sysroot to the source tree with junctions; MSYS cp/tar cannot recreate
+# them without privileges and deep-copy their target (all of work/rust)
+# instead, so copies of a sysroot must leave them out.
+win_links() {
+    [ "$IS_WINDOWS" = 1 ] || return 0
+    (cd "$1" && find . -type l)
 }
 
 # mos_driver <sdk> <mos-target>

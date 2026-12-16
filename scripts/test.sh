@@ -24,19 +24,27 @@ needs_rustc=0
 for t in "${tiers[@]}"; do [ "$t" = llvm ] || needs_rustc=1; done
 if [ -z "$toolchain" ]; then
     for s in 2 1; do
-        [ -x "$WORK/rust/build/$host/stage$s/bin/rustc" ] && { toolchain="$WORK/rust/build/$host/stage$s"; break; }
+        [ -x "$WORK/rust/build/$host/stage$s/bin/rustc$EXE" ] && { toolchain="$WORK/rust/build/$host/stage$s"; break; }
     done
 fi
 if [ "$needs_rustc" = 1 ]; then
-    [ -x "$toolchain/bin/rustc" ] || die "no toolchain found (pass its directory)"
+    [ -x "$toolchain/bin/rustc$EXE" ] || die "no toolchain found (pass its directory)"
 fi
 
 sdk=$("$ROOT/scripts/build-sdk.sh")
 export PATH="$(unix_path "$sdk/bin"):$PATH"
-[ "$needs_rustc" = 0 ] || export RUSTC="$toolchain/bin/rustc"
+[ "$needs_rustc" = 0 ] || export RUSTC="$toolchain/bin/rustc$EXE"
 CARGO="${CARGO:-cargo}"
 SIZE_THRESHOLD="${SIZE_THRESHOLD:-5}"
 sim_target=mos-sim-none
+
+# Windows: rustc cannot find the SDK's .bat platform drivers by the bare name
+# in the target specs; point cargo at them (a no-op on other hosts).
+[ "$needs_rustc" = 0 ] || mos_linker_env "$sdk" $("$RUSTC" --print target-list | grep '^mos-')
+
+# mos-sim.exe writes its stdout in text mode (\r\n); on Windows compare the
+# output with the carriage returns removed.
+sim_stdout() { if [ "$IS_WINDOWS" = 1 ]; then tr -d '\r'; else cat; fi; }
 
 report="$WORK/test-report.txt"
 : > "$report"
@@ -56,15 +64,20 @@ mos_targets() {
 # as WARN instead of failing the tier; any other failing test still fails it.
 # Delete the file once the tests are fixed or the series is verified.
 tier_llvm() {
-    local lit="$WORK/llvm-build/bin/llvm-lit"
-    if [ ! -x "$lit" ]; then skip "llvm: $lit not found (LLVM restored from cache?)"; return; fi
+    local lit="$WORK/llvm-build/bin/llvm-lit" lit_cmd
+    lit_cmd=("$lit")
+    # On Windows CMake writes the lit driver as llvm-lit.py.
+    if [ "$IS_WINDOWS" = 1 ]; then lit="$lit.py"; lit_cmd=("$PYTHON" "$lit"); fi
+    if [ ! -f "$lit" ] || { [ "$IS_WINDOWS" = 0 ] && [ ! -x "$lit" ]; }; then
+        skip "llvm: $lit not found (LLVM restored from cache?)"; return
+    fi
     local d log known="" t unexpected
     local series_dir
     series_dir=$(llvm_series_dir "${CHANNEL:-stable}" --allow-missing)
     [ -f "$series_dir/KNOWN_LIT_FAILURES" ] && known=$(grep -v '^[[:space:]]*\(#\|$\)' "$series_dir/KNOWN_LIT_FAILURES")
     for d in CodeGen/MOS MC/MOS; do
         log="$WORK/lit-${d//\//-}.log"
-        if "$lit" -v -j "$JOBS" "$WORK/llvm-project/llvm/test/$d" >"$log" 2>&1; then
+        if "${lit_cmd[@]}" -v -j "$JOBS" "$WORK/llvm-project/llvm/test/$d" >"$log" 2>&1; then
             pass "llvm: lit $d"
             continue
         fi
@@ -123,8 +136,8 @@ tier_run() {
         bin="$WORK/test-programs/target/$sim_target/release/$p"
         out=$(mktemp)
         set +e
-        timeout 60 mos-sim "$bin" >"$out" 2>"$out.err"
-        code=$?
+        timeout 60 mos-sim "$bin" 2>"$out.err" | sim_stdout >"$out"
+        code=${PIPESTATUS[0]}
         set -e
         want_code=$(cat "$ROOT/tests/programs/$p/expected.exit" 2>/dev/null || echo 0)
         if ! cmp -s "$out" "$ROOT/tests/programs/$p/expected.stdout"; then
@@ -194,7 +207,7 @@ panic = "abort"
 EOF
     # Not -q: the log must show the linker_messages warnings, if any.
     if ! (cd "$d/smoke" && "$CARGO" build --release --target "$sim_target") >"$WORK/smoke.log" 2>&1 \
-       || [ "$(mos-sim "$d/smoke/target/$sim_target/release/smoke")" != "Hello, world!" ]; then
+       || [ "$(mos-sim "$d/smoke/target/$sim_target/release/smoke" | sim_stdout)" != "Hello, world!" ]; then
         fail "smoke: see $WORK/smoke.log"
     elif grep -q "linker stderr" "$WORK/smoke.log"; then
         # The SDK driver and lld are silent on a clean link (rust patches
