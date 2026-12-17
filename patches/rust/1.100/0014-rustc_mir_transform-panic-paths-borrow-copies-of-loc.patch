@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rust-mos-sync <rust-mos-sync@localhost>
+Date: Thu, 17 Dec 2026 02:58:38 +0100
+Subject: [PATCH] rustc_mir_transform: panic paths borrow copies of locals on
+ MOS
+
+A local that an assert! message borrows lived on the soft stack, and every
+assignment to it in a loop became a store that only the panic path reads.
+The new MOS-only pass ColdBorrowCopy makes the only shared borrow of a small
+Copy + Freeze local, in a block that can neither return nor loop, borrow a
+copy instead, so the local stays in registers.
+---
+ .../src/cold_borrow_copy.rs                   | 182 ++++++++++++++++++
+ compiler/rustc_mir_transform/src/lib.rs       |   3 +
+ 2 files changed, 185 insertions(+)
+ create mode 100644 compiler/rustc_mir_transform/src/cold_borrow_copy.rs
+
+diff --git a/compiler/rustc_mir_transform/src/cold_borrow_copy.rs b/compiler/rustc_mir_transform/src/cold_borrow_copy.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c51fe19e6c27fc02597eb951f1893041c58e2948
+--- /dev/null
++++ b/compiler/rustc_mir_transform/src/cold_borrow_copy.rs
+@@ -0,0 +1,182 @@
++//! MOS only: borrow a copy of a local in a cold path instead of the local itself.
++//!
++//! `assert!(x == y, "{} {}", len, i)` borrows `len` and `i` for the panic message. The borrow
++//! sits in the block that panics, but a borrowed local lives in memory for its whole life, so
++//! every assignment to `i` in the loop around the `assert!` becomes a store to the stack that
++//! only the panic path reads. LLVM does not sink such stores into the panic block. On the
++//! 6502, where a 16-bit store to the soft stack costs a dozen instructions, this doubles the
++//! cost of tight test loops.
++//!
++//! This pass rewrites
++//! ```text
++//! bbN: _r = &_i;          // the only borrow of `_i`, in a block that never returns
++//! ```
++//! into
++//! ```text
++//! bbN: StorageLive(_t); _t = copy _i; _r = &_t;
++//! ```
++//! so `_i` is no longer borrowed and codegen keeps it in registers.
++//!
++//! This is sound when `_i` is `Copy` and `Freeze` and is borrowed exactly once, by a shared
++//! borrow of the whole local, and its address is taken in no other way: while the shared borrow
++//! lives `_i` cannot change, and no other pointer to `_i` exists to compare addresses with.
++//! The pass only rewrites borrows in blocks that are in no cycle and from which the function
++//! can neither return nor unwind to its caller, so the copy runs at most once per call, and
++//! only on the way to a diverging call such as a panic.
++
++use rustc_index::bit_set::DenseBitSet;
++use rustc_index::{IndexSlice, IndexVec};
++use rustc_middle::mir::visit::{MutatingUseContext, PlaceContext, Visitor};
++use rustc_middle::mir::*;
++use rustc_middle::ty::TyCtxt;
++use rustc_target::spec::Arch;
++
++use crate::PassPolicy;
++
++pub(super) struct ColdBorrowCopy;
++
++/// Copies larger than this are not worth it: a cold block copying a large value costs code.
++const MAX_SIZE: u64 = 8;
++
++impl<'tcx> crate::MirPass<'tcx> for ColdBorrowCopy {
++    fn policy(&self, ctx: &crate::PassCtx<'_>) -> PassPolicy {
++        PassPolicy::optional(ctx.target.arch == Arch::Mos && ctx.mir_opt_level() >= 2)
++    }
++
++    fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
++        let candidates = find_candidates(body);
++        if candidates.is_empty() {
++            return;
++        }
++        let blocks = &body.basic_blocks;
++        let leaves = may_leave(blocks);
++        let typing_env = body.typing_env(tcx);
++
++        // (block, statement index, borrowed local), rewritten from the last statement backwards.
++        let mut work = Vec::new();
++        for (local, loc) in candidates.into_iter_enumerated() {
++            let Some(loc) = loc else { continue };
++            let bb = loc.block;
++            if leaves.contains(bb) || blocks[bb].is_cleanup || in_cycle(blocks, bb) {
++                continue;
++            }
++            let ty = body.local_decls[local].ty;
++            if !tcx.type_is_copy_modulo_regions(typing_env, ty) || !ty.is_freeze(tcx, typing_env) {
++                continue;
++            }
++            let Ok(layout) = tcx.layout_of(typing_env.as_query_input(ty)) else { continue };
++            if layout.size.bytes() > MAX_SIZE {
++                continue;
++            }
++            work.push((bb, loc.statement_index, local));
++        }
++        work.sort_by(|a, b| b.cmp(a));
++
++        for (bb, index, local) in work {
++            let source_info = body.basic_blocks[bb].statements[index].source_info;
++            let ty = body.local_decls[local].ty;
++            let copy = body.local_decls.push(LocalDecl::new(ty, source_info.span));
++            let statements = &mut body.basic_blocks.as_mut_preserves_cfg()[bb].statements;
++            let StatementKind::Assign(assign) = &mut statements[index].kind else { continue };
++            let Rvalue::Ref(_, BorrowKind::Shared, place) = &mut assign.1 else { continue };
++            *place = Place::from(copy);
++            let assign = StatementKind::Assign(Box::new((
++                Place::from(copy),
++                Rvalue::Use(Operand::Copy(Place::from(local)), WithRetag::Yes),
++            )));
++            statements.insert(index, Statement::new(source_info, assign));
++            statements.insert(index, Statement::new(source_info, StatementKind::StorageLive(copy)));
++        }
++    }
++}
++
++/// For each local: the location of its only borrow, if that is a shared borrow of the whole
++/// local in an assignment, and nothing else takes its address.
++fn find_candidates(body: &Body<'_>) -> IndexVec<Local, Option<Location>> {
++    struct Finder {
++        found: IndexVec<Local, Option<Location>>,
++        disqualified: DenseBitSet<Local>,
++    }
++    impl<'tcx> Visitor<'tcx> for Finder {
++        fn visit_statement(&mut self, statement: &Statement<'tcx>, location: Location) {
++            if let StatementKind::Assign(assign) = &statement.kind
++                && let (dest, Rvalue::Ref(_, BorrowKind::Shared, place)) = &**assign
++                && let Some(local) = place.as_local()
++            {
++                let already = self.found[local].replace(location).is_some();
++                if already {
++                    self.disqualified.insert(local);
++                }
++                // The borrowed place itself is handled; the destination still needs a look.
++                self.visit_place(dest, PlaceContext::MutatingUse(MutatingUseContext::Store), location);
++                return;
++            }
++            self.super_statement(statement, location);
++        }
++
++        fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, location: Location) {
++            // A borrow through a deref takes the address of the pointee, not of the local.
++            let through_deref = place.projection.iter().any(|p| matches!(p, ProjectionElem::Deref));
++            if !through_deref && (context.may_observe_address() || context.is_borrow()) {
++                self.disqualified.insert(place.local);
++            }
++            self.super_place(place, context, location);
++        }
++    }
++
++    let mut finder = Finder {
++        found: IndexVec::from_elem(None, &body.local_decls),
++        disqualified: DenseBitSet::new_empty(body.local_decls.len()),
++    };
++    finder.visit_body(body);
++    let mut found = finder.found;
++    for local in finder.disqualified.iter() {
++        found[local] = None;
++    }
++    // The return place keeps its storage.
++    found[RETURN_PLACE] = None;
++    found
++}
++
++/// The blocks from which the function may return, or unwind into its caller.
++fn may_leave(blocks: &BasicBlocks<'_>) -> DenseBitSet<BasicBlock> {
++    let mut leaves = DenseBitSet::new_empty(blocks.len());
++    let mut stack = Vec::new();
++    for (bb, data) in blocks.iter_enumerated() {
++        let term = data.terminator();
++        let exits = match term.kind {
++            TerminatorKind::Return
++            | TerminatorKind::UnwindResume
++            | TerminatorKind::TailCall { .. }
++            | TerminatorKind::Yield { .. }
++            | TerminatorKind::CoroutineDrop => true,
++            _ => matches!(term.unwind(), Some(UnwindAction::Continue)),
++        };
++        if exits && leaves.insert(bb) {
++            stack.push(bb);
++        }
++    }
++    while let Some(bb) = stack.pop() {
++        for &pred in &blocks.predecessors()[bb] {
++            if leaves.insert(pred) {
++                stack.push(pred);
++            }
++        }
++    }
++    leaves
++}
++
++/// Whether `bb` can reach itself.
++fn in_cycle(blocks: &IndexSlice<BasicBlock, BasicBlockData<'_>>, bb: BasicBlock) -> bool {
++    let mut seen = DenseBitSet::new_empty(blocks.len());
++    let mut stack: Vec<BasicBlock> = blocks[bb].terminator().successors().collect();
++    while let Some(next) = stack.pop() {
++        if next == bb {
++            return true;
++        }
++        if seen.insert(next) {
++            stack.extend(blocks[next].terminator().successors());
++        }
++    }
++    false
++}
+diff --git a/compiler/rustc_mir_transform/src/lib.rs b/compiler/rustc_mir_transform/src/lib.rs
+index 95a708f125660ee50fa98cd474cfa376949853fd..d262f50f08e496c7038b4511ae52fc696ade15d6 100644
+--- a/compiler/rustc_mir_transform/src/lib.rs
++++ b/compiler/rustc_mir_transform/src/lib.rs
+@@ -134,6 +134,7 @@ macro_rules! pass_names {
+     mod check_mut_restriction : CheckMutRestriction;
+     // This pass is public to allow external drivers to perform MIR cleanup
+     pub mod cleanup_post_borrowck : CleanupPostBorrowck;
++    mod cold_borrow_copy : ColdBorrowCopy;
+ 
+     mod copy_prop : CopyProp;
+     mod coroutine : StateTransform;
+@@ -762,6 +763,8 @@ fn o1<T>(x: T) -> WithMinOptLevel<T> {
+             &dead_store_elimination::DeadStoreElimination::Final,
+             &dest_prop::DestinationPropagation,
+             &simplify::SimplifyLocals::Final,
++            // MOS only: panic paths borrow copies, so that loop variables stay in registers.
++            &cold_borrow_copy::ColdBorrowCopy,
+             &multiple_return_terminators::MultipleReturnTerminators,
+             // Some cleanup necessary at least for LLVM and potentially other codegen backends.
+             &add_call_guards::CriticalCallEdges,
