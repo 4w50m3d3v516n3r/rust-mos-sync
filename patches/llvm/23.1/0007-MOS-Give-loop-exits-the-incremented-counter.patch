@@ -1,0 +1,374 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rust-mos-sync <rust-mos-sync@localhost>
+Date: Fri, 18 Dec 2026 15:49:00 +0000
+Subject: [PATCH] MOS: Give loop exits the incremented counter
+
+A loop exit that names the counter (a panic message with the index, for
+instance) keeps its old value alive next to the incremented one until the
+exit branch, which costs register copies on every iteration. The new IR pass
+MOSPostIncExit, run after LSR and InstCombine, gives such an exit the
+incremented value and subtracts the step there, when the exit leaves from
+the latch that increments the counter and the old value is not used after
+the increment. A freeze keeps the combiners from folding the subtraction
+back. -mos-post-inc-exits (default on) switches it off.
+
+sys_mem's check loops on mos-sim: memmove_overlaps 11.08 M -> 10.21 M
+cycles, memset_lengths 2.32 M -> 2.09 M. C64 SDK test programs:
+3,292,957 -> 3,292,911 bytes. New test CodeGen/MOS/post-inc-exit.ll.
+---
+ llvm/lib/Target/MOS/CMakeLists.txt       |   1 +
+ llvm/lib/Target/MOS/MOS.h                |   1 +
+ llvm/lib/Target/MOS/MOSPostIncExit.cpp   | 177 +++++++++++++++++++++++
+ llvm/lib/Target/MOS/MOSPostIncExit.h     |  24 +++
+ llvm/lib/Target/MOS/MOSTargetMachine.cpp |   7 +-
+ llvm/test/CodeGen/MOS/post-inc-exit.ll   |  69 +++++++++
+ 6 files changed, 278 insertions(+), 1 deletion(-)
+ create mode 100644 llvm/lib/Target/MOS/MOSPostIncExit.cpp
+ create mode 100644 llvm/lib/Target/MOS/MOSPostIncExit.h
+ create mode 100644 llvm/test/CodeGen/MOS/post-inc-exit.ll
+
+diff --git a/llvm/lib/Target/MOS/CMakeLists.txt b/llvm/lib/Target/MOS/CMakeLists.txt
+index 584cc0c4c8cd6e5a12769fe9010815dca989b47a..81f27983b3f6898b3deb12abadeb1e1e507114b8 100644
+--- a/llvm/lib/Target/MOS/CMakeLists.txt
++++ b/llvm/lib/Target/MOS/CMakeLists.txt
+@@ -41,6 +41,7 @@ add_llvm_target(MOSCodeGen
+   MOSMCInstLower.cpp
+   MOSMachineScheduler.cpp
+   MOSNonReentrant.cpp
++  MOSPostIncExit.cpp
+   MOSPostRAScavenging.cpp
+   MOSRegisterBankInfo.cpp
+   MOSRegisterInfo.cpp
+diff --git a/llvm/lib/Target/MOS/MOS.h b/llvm/lib/Target/MOS/MOS.h
+index 66964b1fe0a07f899e2fdbe1b9985c796c0d5fa1..c9fffc50d7395fc3d4d9c07ebb876e464800eb20 100644
+--- a/llvm/lib/Target/MOS/MOS.h
++++ b/llvm/lib/Target/MOS/MOS.h
+@@ -27,6 +27,7 @@ void initializeMOSInternalizePass(PassRegistry &);
+ void initializeMOSLateOptimizationPass(PassRegistry &);
+ void initializeMOSLowerSelectPass(PassRegistry &);
+ void initializeMOSNonReentrantPass(PassRegistry &);
++void initializeMOSPostIncExitPass(PassRegistry &);
+ void initializeMOSPostRAScavengingPass(PassRegistry &);
+ void initializeMOSShiftRotateChainPass(PassRegistry &);
+ void initializeMOSStaticStackAllocPass(PassRegistry &);
+diff --git a/llvm/lib/Target/MOS/MOSPostIncExit.cpp b/llvm/lib/Target/MOS/MOSPostIncExit.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a4b4092218c902d70bbb3f32eaf03305db0be132
+--- /dev/null
++++ b/llvm/lib/Target/MOS/MOSPostIncExit.cpp
+@@ -0,0 +1,177 @@
++//===-- MOSPostIncExit.cpp - MOS Post-Increment Loop Exits ----------------===//
++//
++// Part of LLVM-MOS, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// This file defines the MOS post-increment loop exit pass.
++//
++// A loop exit that uses the old value of a counter (a panic message that names
++// the index, for instance) keeps that value alive next to the incremented one
++// until the exit branch. On the 6502 that costs register copies on every
++// iteration. If the exit leaves from the latch that increments the counter,
++// this pass gives the exit the incremented value and subtracts the step there,
++// so the old value dies at the increment. It runs after LSR and InstCombine,
++// which would fold the subtraction back.
++//
++//===----------------------------------------------------------------------===//
++
++#include "MOSPostIncExit.h"
++
++#include "MOS.h"
++
++#include "llvm/Analysis/LoopInfo.h"
++#include "llvm/IR/Constants.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/PatternMatch.h"
++#include "llvm/InitializePasses.h"
++#include "llvm/Support/CommandLine.h"
++
++#define DEBUG_TYPE "mos-post-inc-exit"
++
++using namespace llvm;
++using namespace llvm::PatternMatch;
++
++static cl::opt<bool> MOSPostIncExits(
++    "mos-post-inc-exits", cl::init(true),
++    cl::desc("Give loop exits the incremented counter instead of the old one"),
++    cl::Hidden);
++
++namespace {
++
++struct MOSPostIncExit : public FunctionPass {
++  static char ID;
++
++  MOSPostIncExit() : FunctionPass(ID) {
++    initializeMOSPostIncExitPass(*PassRegistry::getPassRegistry());
++  }
++
++  void getAnalysisUsage(AnalysisUsage &AU) const override {
++    AU.addRequired<LoopInfoWrapperPass>();
++    AU.addPreserved<LoopInfoWrapperPass>();
++    AU.setPreservesCFG();
++  }
++
++  bool runOnFunction(Function &F) override;
++};
++
++} // namespace
++
++// The increment V + C in Latch, if V isn't used after it in Latch.
++static BinaryOperator *findIncrement(PHINode *V, BasicBlock *Latch,
++                                     ConstantInt *&Step) {
++  for (User *U : V->users()) {
++    auto *Inc = dyn_cast<BinaryOperator>(U);
++    if (!Inc || Inc->getParent() != Latch ||
++        !match(Inc, m_Add(m_Specific(V), m_ConstantInt(Step))))
++      continue;
++    for (Instruction &I :
++         make_range(std::next(Inc->getIterator()), Latch->end()))
++      if (is_contained(I.operands(), V))
++        return nullptr;
++    return Inc;
++  }
++  return nullptr;
++}
++
++static bool rewriteLoop(Loop &L) {
++  BasicBlock *Header = L.getHeader();
++  bool Changed = false;
++  for (BasicBlock *Latch : L.getBlocks()) {
++    // Within the loop, the latch may only go back to the header: then every
++    // other use of the counter in the loop comes before the increment.
++    BasicBlock *Exit = nullptr;
++    bool OnlyHeader = true;
++    for (BasicBlock *Succ : successors(Latch)) {
++      if (L.contains(Succ)) {
++        if (Succ != Header)
++          OnlyHeader = false;
++      } else if (Succ->getSinglePredecessor() == Latch) {
++        Exit = Succ;
++      }
++    }
++    if (!Exit || !OnlyHeader || !L.isLoopLatch(Latch))
++      continue;
++
++    for (PHINode &V : Header->phis()) {
++      // Every use outside the loop must be in the exit block (an LCSSA phi
++      // there, or an instruction), else the old value stays alive anyway.
++      SmallVector<Use *, 4> ExitUses;
++      bool Other = false;
++      for (Use &U : V.uses()) {
++        auto *I = cast<Instruction>(U.getUser());
++        if (L.contains(I))
++          continue;
++        if (I->getParent() == Exit)
++          ExitUses.push_back(&U);
++        else
++          Other = true;
++      }
++      if (ExitUses.empty() || Other)
++        continue;
++      // The old value goes around the loop as well: nothing to gain.
++      bool AroundLoop = false;
++      for (User *U : V.users())
++        if (auto *UP = dyn_cast<PHINode>(U))
++          if (UP->getParent() == Header && UP->getBasicBlockIndex(Latch) >= 0 &&
++              UP->getIncomingValueForBlock(Latch) == &V)
++            AroundLoop = true;
++      if (AroundLoop)
++        continue;
++
++      ConstantInt *Step;
++      BinaryOperator *Inc = findIncrement(&V, Latch, Step);
++      if (!Inc)
++        continue;
++
++      // Inc's value now reaches the exit; it must not be poison there.
++      Inc->dropPoisonGeneratingFlags();
++      PHINode *IncExit = PHINode::Create(Inc->getType(), 1,
++                                         Inc->getName() + ".exit",
++                                         Exit->begin());
++      IncExit->addIncoming(Inc, Latch);
++      // The freeze keeps the combiners from folding (V + Step) - Step back to V.
++      auto *Frozen = new FreezeInst(IncExit, Inc->getName() + ".fr",
++                                    Exit->getFirstInsertionPt());
++      auto *Old = BinaryOperator::CreateSub(Frozen, Step, V.getName() + ".old",
++                                            std::next(Frozen->getIterator()));
++      // The exit's only predecessor is the latch, so an LCSSA phi there is
++      // just the old value.
++      SmallVector<PHINode *, 2> Phis;
++      for (Use *U : ExitUses) {
++        if (auto *PN = dyn_cast<PHINode>(U->getUser()))
++          Phis.push_back(PN);
++        else
++          U->set(Old);
++      }
++      for (PHINode *PN : Phis) {
++        PN->replaceAllUsesWith(Old);
++        PN->eraseFromParent();
++      }
++      Changed = true;
++    }
++  }
++  return Changed;
++}
++
++bool MOSPostIncExit::runOnFunction(Function &F) {
++  if (!MOSPostIncExits || skipFunction(F))
++    return false;
++  LoopInfo &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
++  bool Changed = false;
++  for (Loop *L : LI.getLoopsInPreorder())
++    Changed |= rewriteLoop(*L);
++  return Changed;
++}
++
++char MOSPostIncExit::ID = 0;
++
++INITIALIZE_PASS_BEGIN(MOSPostIncExit, DEBUG_TYPE,
++                      "MOS Post-Increment Loop Exits", false, false)
++INITIALIZE_PASS_DEPENDENCY(LoopInfoWrapperPass)
++INITIALIZE_PASS_END(MOSPostIncExit, DEBUG_TYPE,
++                    "MOS Post-Increment Loop Exits", false, false)
++
++FunctionPass *llvm::createMOSPostIncExitPass() { return new MOSPostIncExit(); }
+diff --git a/llvm/lib/Target/MOS/MOSPostIncExit.h b/llvm/lib/Target/MOS/MOSPostIncExit.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7bf8d6a9892200958cf57d63a14b22ddf4f36843
+--- /dev/null
++++ b/llvm/lib/Target/MOS/MOSPostIncExit.h
+@@ -0,0 +1,24 @@
++//===-- MOSPostIncExit.h - MOS Post-Increment Loop Exits --------*- C++ -*-===//
++//
++// Part of LLVM-MOS, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++//
++// This file declares the MOS post-increment loop exit pass.
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_LIB_TARGET_MOS_MOSPOSTINCEXIT_H
++#define LLVM_LIB_TARGET_MOS_MOSPOSTINCEXIT_H
++
++#include "llvm/Pass.h"
++
++namespace llvm {
++
++FunctionPass *createMOSPostIncExitPass();
++
++} // namespace llvm
++
++#endif // not LLVM_LIB_TARGET_MOS_MOSPOSTINCEXIT_H
+diff --git a/llvm/lib/Target/MOS/MOSTargetMachine.cpp b/llvm/lib/Target/MOS/MOSTargetMachine.cpp
+index aaa39b872147c2fedbb0a46e7d195d0057db6832..0d663d3ca62fe3de5b161c419493091b811ad90d 100644
+--- a/llvm/lib/Target/MOS/MOSTargetMachine.cpp
++++ b/llvm/lib/Target/MOS/MOSTargetMachine.cpp
+@@ -44,6 +44,7 @@
+ #include "MOSMachineFunctionInfo.h"
+ #include "MOSMachineScheduler.h"
+ #include "MOSNonReentrant.h"
++#include "MOSPostIncExit.h"
+ #include "MOSPostRAScavenging.h"
+ #include "MOSShiftRotateChain.h"
+ #include "MOSStaticStackAlloc.h"
+@@ -66,6 +67,7 @@ extern "C" LLVM_EXTERNAL_VISIBILITY void LLVMInitializeMOSTarget() {
+   initializeMOSLateOptimizationPass(PR);
+   initializeMOSLowerSelectPass(PR);
+   initializeMOSNonReentrantPass(PR);
++  initializeMOSPostIncExitPass(PR);
+   initializeMOSPostRAScavengingPass(PR);
+   initializeMOSShiftRotateChainPass(PR);
+   initializeMOSStaticStackAllocPass(PR);
+@@ -227,8 +229,11 @@ void MOSPassConfig::addIRPasses() {
+     addPass(createMOSNonReentrantPass());
+   TargetPassConfig::addIRPasses();
+   // Clean up after LSR in particular.
+-  if (getOptLevel() != CodeGenOptLevel::None)
++  if (getOptLevel() != CodeGenOptLevel::None) {
+     addPass(createInstructionCombiningPass());
++    // After InstCombine, which would undo it.
++    addPass(createMOSPostIncExitPass());
++  }
+ }
+ 
+ bool MOSPassConfig::addPreISel() { return false; }
+diff --git a/llvm/test/CodeGen/MOS/post-inc-exit.ll b/llvm/test/CodeGen/MOS/post-inc-exit.ll
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e91c04935705936c024127d65db7c3e41642519
+--- /dev/null
++++ b/llvm/test/CodeGen/MOS/post-inc-exit.ll
+@@ -0,0 +1,69 @@
++; RUN: llc -mtriple=mos -O2 -start-before=mos-post-inc-exit -stop-after=mos-post-inc-exit < %s | FileCheck %s
++;
++; A cold exit that reports the counter keeps its old value alive next to the
++; incremented one. The exit gets the incremented value and subtracts the step.
++
++target datalayout = "e-m:e-p:16:8-p1:8:8-i16:8-i32:8-i64:8-f32:8-f64:8-a:8-Fi8-n8"
++
++declare void @report(i16)
++
++; CHECK-LABEL: define void @exit_uses_old(
++; CHECK:         %i.next = add i16 %i, 1
++; CHECK:       fail:
++; CHECK-NEXT:    %i.next.exit = phi i16 [ %i.next, %body ]
++; CHECK-NEXT:    %i.next.fr = freeze i16 %i.next.exit
++; CHECK-NEXT:    %i.old = sub i16 %i.next.fr, 1
++; CHECK-NEXT:    call void @report(i16 %i.old)
++define void @exit_uses_old(ptr %p) {
++entry:
++  br label %loop
++
++loop:
++  %i = phi i16 [ 0, %entry ], [ %i.next, %body ]
++  %done = icmp eq i16 %i, 1100
++  br i1 %done, label %exit, label %body
++
++body:
++  %a = getelementptr i8, ptr %p, i16 %i
++  %v = load i8, ptr %a
++  %ok = icmp eq i8 %v, 0
++  %i.next = add nuw nsw i16 %i, 1
++  br i1 %ok, label %loop, label %fail
++
++fail:
++  call void @report(i16 %i)
++  unreachable
++
++exit:
++  ret void
++}
++
++; The old value is still used after the increment: nothing changes.
++; CHECK-LABEL: define void @used_after_increment(
++; CHECK:         %i.next = add nuw nsw i16 %i, 1
++; CHECK:       fail:
++; CHECK-NEXT:    call void @report(i16 %i)
++define void @used_after_increment(ptr %p, ptr %q) {
++entry:
++  br label %loop
++
++loop:
++  %i = phi i16 [ 0, %entry ], [ %i.next, %body ]
++  %done = icmp eq i16 %i, 1100
++  br i1 %done, label %exit, label %body
++
++body:
++  %a = getelementptr i8, ptr %p, i16 %i
++  %v = load i8, ptr %a
++  %ok = icmp eq i8 %v, 0
++  %i.next = add nuw nsw i16 %i, 1
++  store i16 %i, ptr %q
++  br i1 %ok, label %loop, label %fail
++
++fail:
++  call void @report(i16 %i)
++  unreachable
++
++exit:
++  ret void
++}
