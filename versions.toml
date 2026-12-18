@@ -33,4 +33,4 @@ sha256_windows = "95d12222a8c6922ff5a61b594db1541ddae3ac964bc76ac040702ecd050243
 commit = "0eaa8d9762d02631346bdd90ddd67bcc851ad75e"
 
 [release]
-mos_revision = 4
+mos_revision = 5
