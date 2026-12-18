@@ -1,0 +1,473 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: rust-mos-sync <rust-mos-sync@localhost>
+Date: Fri, 18 Dec 2026 15:48:54 +0000
+Subject: [PATCH] MOS: Drop compares that repeat the predecessor's last compare
+
+A multi-byte comparison compares the high bytes and branches on Z; the
+successor that needs C compares the high bytes again, often after loading
+them again. Branches keep registers and flags, so when a block's only
+predecessor ends with the same loads and compare (no memory operands), and
+running them twice changes nothing, MOSLateOptimization now drops the
+block's copy.
+
+C64 SDK test programs: 3,304,866 -> 3,292,957 bytes (142 programs, all
+smaller). sys_mem's check loops on mos-sim: memmove_overlaps 11.40 M -> 11.08 M
+cycles, memset_lengths 2.41 M -> 2.32 M. New test CodeGen/MOS/repeated-cmp.mir;
+integer-compare.ll loses its four repeated compares.
+---
+ llvm/lib/Target/MOS/MOSLateOptimization.cpp | 138 +++++++++++
+ llvm/test/CodeGen/MOS/integer-compare.ll    |   4 -
+ llvm/test/CodeGen/MOS/repeated-cmp.mir      | 245 ++++++++++++++++++++
+ 3 files changed, 383 insertions(+), 4 deletions(-)
+ create mode 100644 llvm/test/CodeGen/MOS/repeated-cmp.mir
+
+diff --git a/llvm/lib/Target/MOS/MOSLateOptimization.cpp b/llvm/lib/Target/MOS/MOSLateOptimization.cpp
+index f2d0597ca08509e3e93b6be31db379efc7e74d45..7e352607e3d6015882b1889de338347d4228c791 100644
+--- a/llvm/lib/Target/MOS/MOSLateOptimization.cpp
++++ b/llvm/lib/Target/MOS/MOSLateOptimization.cpp
+@@ -49,6 +49,7 @@ public:
+   void lowerCmpZero(MachineInstr &MI) const;
+   bool combineLdImm(MachineBasicBlock &MBB) const;
+   bool tailJMP(MachineBasicBlock &MBB) const;
++  bool removeRepeatedCmp(MachineBasicBlock &MBB) const;
+ };
+ 
+ bool MOSLateOptimization::runOnMachineFunction(MachineFunction &MF) {
+@@ -57,6 +58,7 @@ bool MOSLateOptimization::runOnMachineFunction(MachineFunction &MF) {
+     Changed |= lowerCmpZeros(MBB);
+     Changed |= combineLdImm(MBB);
+     Changed |= tailJMP(MBB);
++    Changed |= removeRepeatedCmp(MBB);
+   }
+   return Changed;
+ }
+@@ -412,6 +414,142 @@ bool MOSLateOptimization::tailJMP(MachineBasicBlock &MBB) const {
+   return true;
+ }
+ 
++// A multi-byte comparison compares the high bytes, then branches on Z; one
++// successor compares the next bytes, the other loads and compares the high bytes
++// again to get C. Branches keep registers and flags, so if a block begins with
++// the instructions its only predecessor ends with, and running them twice gives
++// the same state as running them once, the block's copy is redundant.
++static bool isRepeatable(const MachineInstr &MI) {
++  switch (MI.getOpcode()) {
++  default:
++    return false;
++  // No memory operands: reading memory twice may matter.
++  case MOS::CMPImm:
++  case MOS::CMPImag8:
++  case MOS::LDImm:
++  case MOS::LDImag8:
++    return !MI.hasUnmodeledSideEffects() && MI.memoperands_empty();
++  }
++}
++
++static bool sameInstr(const MachineInstr &A, const MachineInstr &B) {
++  if (A.getOpcode() != B.getOpcode() ||
++      A.getNumExplicitOperands() != B.getNumExplicitOperands())
++    return false;
++  for (unsigned I = 0, E = A.getNumExplicitOperands(); I != E; ++I) {
++    const MachineOperand &X = A.getOperand(I);
++    const MachineOperand &Y = B.getOperand(I);
++    if (X.isReg() != Y.isReg())
++      return false;
++    if (X.isReg()) {
++      if (X.getReg() != Y.getReg() || X.isDef() != Y.isDef())
++        return false;
++    } else if (!X.isIdenticalTo(Y)) {
++      return false;
++    }
++  }
++  return true;
++}
++
++bool MOSLateOptimization::removeRepeatedCmp(MachineBasicBlock &MBB) const {
++  if (MBB.pred_size() != 1)
++    return false;
++  MachineBasicBlock &Pred = **MBB.pred_begin();
++  if (&Pred == &MBB)
++    return false;
++  const TargetRegisterInfo *TRI =
++      MBB.getParent()->getSubtarget().getRegisterInfo();
++
++  // The block's prefix, up to and including its first compare.
++  SmallVector<MachineInstr *, 3> Seq;
++  for (MachineInstr &MI : MBB) {
++    if (MI.isDebugInstr())
++      continue;
++    if (!isRepeatable(MI) || Seq.size() == 3)
++      return false;
++    Seq.push_back(&MI);
++    if (MI.isCompare() || MI.getOpcode() == MOS::CMPImm ||
++        MI.getOpcode() == MOS::CMPImag8)
++      break;
++  }
++  if (Seq.empty() || (Seq.back()->getOpcode() != MOS::CMPImm &&
++                      Seq.back()->getOpcode() != MOS::CMPImag8))
++    return false;
++
++  // Running it twice changes nothing if no instruction overwrites what an
++  // earlier one read, unless an even earlier one wrote it first.
++  for (unsigned J = 0; J != Seq.size(); ++J)
++    for (const MachineOperand &MO : Seq[J]->uses()) {
++      if (!MO.isReg() || !MO.getReg())
++        continue;
++      auto Writes = [&](unsigned K) {
++        return Seq[K]->modifiesRegister(MO.getReg(), TRI);
++      };
++      bool Before = false, After = false;
++      for (unsigned K = 0; K != Seq.size(); ++K)
++        (K < J ? Before : After) |= Writes(K);
++      if (After && !Before)
++        return false;
++    }
++
++  // The predecessor: the same instructions, then only branches.
++  SmallVector<MachineInstr *, 2> Branches;
++  SmallVector<MachineInstr *, 3> PredSeq;
++  for (MachineInstr &J : mbb_reverse(Pred)) {
++    if (J.isDebugInstr())
++      continue;
++    if (PredSeq.empty() && J.isBranch()) {
++      Branches.push_back(&J);
++      continue;
++    }
++    PredSeq.push_back(&J);
++    if (PredSeq.size() == Seq.size())
++      break;
++  }
++  if (PredSeq.size() != Seq.size())
++    return false;
++  std::reverse(PredSeq.begin(), PredSeq.end());
++  for (unsigned I = 0; I != Seq.size(); ++I)
++    if (!sameInstr(*Seq[I], *PredSeq[I]))
++      return false;
++
++  // What the sequence defines, and reads, must pass the branches unchanged.
++  for (const MachineInstr *Br : Branches)
++    for (const MachineInstr *MI : Seq)
++      for (const MachineOperand &MO : MI->operands())
++        if (MO.isReg() && MO.getReg() && Br->modifiesRegister(MO.getReg(), TRI))
++          return false;
++
++  // The registers the block's copy defines may now come from the predecessor.
++  for (unsigned I = 0; I != Seq.size(); ++I) {
++    for (const MachineOperand &MO : Seq[I]->operands()) {
++      if (!MO.isReg() || !MO.isDef() || MO.isDead())
++        continue;
++      Register R = MO.getReg();
++      bool Defined = false;
++      for (MachineOperand &PMO : PredSeq[I]->operands()) {
++        if (PMO.isReg() && PMO.isDef() && PMO.getReg() == R) {
++          PMO.setIsDead(false);
++          Defined = true;
++        }
++      }
++      if (!Defined)
++        PredSeq[I]->addOperand(MachineOperand::CreateReg(R, /*isDef=*/true,
++                                                         /*isImp=*/true));
++      for (unsigned K = I + 1; K != Seq.size(); ++K)
++        PredSeq[K]->clearRegisterKills(R, TRI);
++      for (MachineInstr *Br : Branches)
++        Br->clearRegisterKills(R, TRI);
++      if (!MBB.isLiveIn(R))
++        MBB.addLiveIn(R);
++    }
++  }
++  MBB.sortUniqueLiveIns();
++  for (MachineInstr *MI : Seq)
++    MI->eraseFromParent();
++  return true;
++}
++
+ } // namespace
+ 
+ char MOSLateOptimization::ID = 0;
+diff --git a/llvm/test/CodeGen/MOS/integer-compare.ll b/llvm/test/CodeGen/MOS/integer-compare.ll
+index 1565e9f567836349ff9b7e052fece15b623d0187..f0d3eadc76d3ba9af9d577ad8fc1f94ddb519663 100644
+--- a/llvm/test/CodeGen/MOS/integer-compare.ll
++++ b/llvm/test/CodeGen/MOS/integer-compare.ll
+@@ -58,7 +58,6 @@ define zeroext i1 @ule(i16 %a, i16 %b) {
+ ; CHECK-NEXT:    lda #1
+ ; CHECK-NEXT:    rts
+ ; CHECK-NEXT:  .LBB2_3: ; %entry
+-; CHECK-NEXT:    cpy __rc5
+ ; CHECK-NEXT:    bcs .LBB2_2
+ ; CHECK-NEXT:  .LBB2_4: ; %entry
+ ; CHECK-NEXT:    lda #0
+@@ -80,7 +79,6 @@ define zeroext i1 @ult(i16 %a, i16 %b) {
+ ; CHECK-NEXT:    lda #0
+ ; CHECK-NEXT:    rts
+ ; CHECK-NEXT:  .LBB3_3: ; %entry
+-; CHECK-NEXT:    cpx __rc3
+ ; CHECK-NEXT:    bcs .LBB3_2
+ ; CHECK-NEXT:  .LBB3_4: ; %entry
+ ; CHECK-NEXT:    lda #1
+@@ -102,7 +100,6 @@ define zeroext i1 @uge(i16 %a, i16 %b) {
+ ; CHECK-NEXT:    lda #1
+ ; CHECK-NEXT:    rts
+ ; CHECK-NEXT:  .LBB4_3: ; %entry
+-; CHECK-NEXT:    cpx __rc3
+ ; CHECK-NEXT:    bcs .LBB4_2
+ ; CHECK-NEXT:  .LBB4_4: ; %entry
+ ; CHECK-NEXT:    lda #0
+@@ -128,7 +125,6 @@ define zeroext i1 @ugt(i16 %a, i16 %b) {
+ ; CHECK-NEXT:    lda #0
+ ; CHECK-NEXT:    rts
+ ; CHECK-NEXT:  .LBB5_3: ; %entry
+-; CHECK-NEXT:    cpy __rc5
+ ; CHECK-NEXT:    bcs .LBB5_2
+ ; CHECK-NEXT:  .LBB5_4: ; %entry
+ ; CHECK-NEXT:    lda #1
+diff --git a/llvm/test/CodeGen/MOS/repeated-cmp.mir b/llvm/test/CodeGen/MOS/repeated-cmp.mir
+new file mode 100644
+index 0000000000000000000000000000000000000000..84c1c810dcf8cb57e8c0aed0241b58d1333f2b0a
+--- /dev/null
++++ b/llvm/test/CodeGen/MOS/repeated-cmp.mir
+@@ -0,0 +1,245 @@
++# NOTE: Assertions have been autogenerated by utils/update_mir_test_checks.py UTC_ARGS: --version 6
++# RUN: llc -mtriple=mos -run-pass=mos-late-opt -verify-machineinstrs -o - %s | FileCheck %s
++#
++# A multi-byte comparison compares the high bytes, branches on Z, and the
++# successor that needs C repeats the compare (and the load before it). With a
++# single predecessor that ends with the same instructions, the repeat goes.
++---
++name:            repeated_cmp
++tracksRegLiveness: true
++body:             |
++  ; CHECK-LABEL: name: repeated_cmp
++  ; CHECK: bb.0:
++  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.3(0x40000000)
++  ; CHECK-NEXT:   liveins: $a, $x, $rc2, $rc3
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   $c = CMPImag8 renamable $x, renamable $rc3, implicit-def $c, implicit-def $z
++  ; CHECK-NEXT:   BR %bb.3, killed $z, 0
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.1:
++  ; CHECK-NEXT:   successors: %bb.4(0x40000000), %bb.2(0x40000000)
++  ; CHECK-NEXT:   liveins: $a, $rc2
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   renamable $c = CMPImag8 killed renamable $a, killed renamable $rc2
++  ; CHECK-NEXT:   BR %bb.4, killed renamable $c, 1, implicit-def dead $c
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.2:
++  ; CHECK-NEXT:   renamable $a = LDImm 1
++  ; CHECK-NEXT:   RTS implicit killed $a
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.3:
++  ; CHECK-NEXT:   successors: %bb.4(0x40000000), %bb.2(0x40000000)
++  ; CHECK-NEXT:   liveins: $c, $x, $rc3
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   BR %bb.2, killed renamable $c, 0
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.4:
++  ; CHECK-NEXT:   renamable $a = LDImm 0
++  ; CHECK-NEXT:   RTS implicit killed $a
++  bb.0:
++    successors: %bb.1, %bb.3
++    liveins: $a, $x, $rc2, $rc3
++
++    dead $c = CMPImag8 renamable $x, renamable $rc3, implicit-def dead $c, implicit-def $z
++    BR %bb.3, killed $z, 0
++
++  bb.1:
++    successors: %bb.4, %bb.2
++    liveins: $a, $rc2
++
++    renamable $c = CMPImag8 killed renamable $a, killed renamable $rc2
++    BR %bb.4, killed renamable $c, 1, implicit-def dead $c
++
++  bb.2:
++    renamable $a = LDImm 1
++    RTS implicit killed $a
++
++  bb.3:
++    successors: %bb.4, %bb.2
++    liveins: $x, $rc3
++
++    renamable $c = CMPImag8 killed renamable $x, killed renamable $rc3
++    BR %bb.2, killed renamable $c, 0
++
++  bb.4:
++    renamable $a = LDImm 0
++    RTS implicit killed $a
++...
++---
++name:            repeated_load_cmp
++tracksRegLiveness: true
++body:             |
++  ; CHECK-LABEL: name: repeated_load_cmp
++  ; CHECK: bb.0:
++  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.3(0x40000000)
++  ; CHECK-NEXT:   liveins: $rc2, $rc3, $rc4
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   $a = LDImag8 $rc4
++  ; CHECK-NEXT:   $c = CMPImag8 $a, renamable $rc3, implicit-def $c, implicit-def $z
++  ; CHECK-NEXT:   BR %bb.3, killed $z, 0
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.1:
++  ; CHECK-NEXT:   successors: %bb.4(0x40000000), %bb.2(0x40000000)
++  ; CHECK-NEXT:   liveins: $rc2, $rc3
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   $a = LDImag8 $rc2
++  ; CHECK-NEXT:   renamable $c = CMPImag8 killed renamable $a, killed renamable $rc3
++  ; CHECK-NEXT:   BR %bb.4, killed renamable $c, 1
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.2:
++  ; CHECK-NEXT:   renamable $a = LDImm 1
++  ; CHECK-NEXT:   RTS implicit killed $a
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.3:
++  ; CHECK-NEXT:   successors: %bb.4(0x40000000), %bb.2(0x40000000)
++  ; CHECK-NEXT:   liveins: $a, $c, $rc3, $rc4
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   BR %bb.2, killed renamable $c, 0
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.4:
++  ; CHECK-NEXT:   renamable $a = LDImm 0
++  ; CHECK-NEXT:   RTS implicit killed $a
++  bb.0:
++    successors: %bb.1, %bb.3
++    liveins: $rc2, $rc3, $rc4
++
++    $a = LDImag8 $rc4
++    dead $c = CMPImag8 killed $a, renamable $rc3, implicit-def dead $c, implicit-def $z
++    BR %bb.3, killed $z, 0
++
++  bb.1:
++    successors: %bb.4, %bb.2
++    liveins: $rc2, $rc3
++
++    $a = LDImag8 $rc2
++    renamable $c = CMPImag8 killed renamable $a, killed renamable $rc3
++    BR %bb.4, killed renamable $c, 1
++
++  bb.2:
++    renamable $a = LDImm 1
++    RTS implicit killed $a
++
++  bb.3:
++    successors: %bb.4, %bb.2
++    liveins: $rc3, $rc4
++
++    $a = LDImag8 $rc4
++    renamable $c = CMPImag8 killed $a, killed renamable $rc3
++    BR %bb.2, killed renamable $c, 0
++
++  bb.4:
++    renamable $a = LDImm 0
++    RTS implicit killed $a
++...
++---
++# bb.3 has two predecessors: its compare stays.
++name:            two_predecessors
++tracksRegLiveness: true
++body:             |
++  ; CHECK-LABEL: name: two_predecessors
++  ; CHECK: bb.0:
++  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.3(0x40000000)
++  ; CHECK-NEXT:   liveins: $a, $x, $rc2, $rc3
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   dead $c = CMPImag8 renamable $x, renamable $rc3, implicit-def dead $c, implicit-def $z
++  ; CHECK-NEXT:   BR %bb.3, killed $z, 0
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.1:
++  ; CHECK-NEXT:   successors: %bb.3(0x40000000), %bb.2(0x40000000)
++  ; CHECK-NEXT:   liveins: $a, $x, $rc2, $rc3
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   dead $c = CMPImag8 renamable $a, renamable $rc2, implicit-def dead $c, implicit-def $z
++  ; CHECK-NEXT:   BR %bb.3, killed $z, 0
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.2:
++  ; CHECK-NEXT:   renamable $a = LDImm 1
++  ; CHECK-NEXT:   RTS implicit killed $a
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.3:
++  ; CHECK-NEXT:   successors: %bb.4(0x40000000), %bb.2(0x40000000)
++  ; CHECK-NEXT:   liveins: $x, $rc3
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   renamable $c = CMPImag8 killed renamable $x, killed renamable $rc3
++  ; CHECK-NEXT:   BR %bb.2, killed renamable $c, 0
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.4:
++  ; CHECK-NEXT:   renamable $a = LDImm 0
++  ; CHECK-NEXT:   RTS implicit killed $a
++  bb.0:
++    successors: %bb.1, %bb.3
++    liveins: $a, $x, $rc2, $rc3
++
++    dead $c = CMPImag8 renamable $x, renamable $rc3, implicit-def dead $c, implicit-def $z
++    BR %bb.3, killed $z, 0
++
++  bb.1:
++    successors: %bb.3, %bb.2
++    liveins: $a, $x, $rc2, $rc3
++
++    dead $c = CMPImag8 renamable $a, renamable $rc2, implicit-def dead $c, implicit-def $z
++    BR %bb.3, killed $z, 0
++
++  bb.2:
++    renamable $a = LDImm 1
++    RTS implicit killed $a
++
++  bb.3:
++    successors: %bb.4, %bb.2
++    liveins: $x, $rc3
++
++    renamable $c = CMPImag8 killed renamable $x, killed renamable $rc3
++    BR %bb.2, killed renamable $c, 0
++
++  bb.4:
++    renamable $a = LDImm 0
++    RTS implicit killed $a
++...
++---
++# The predecessor compares other values: the compare stays.
++name:            other_values
++tracksRegLiveness: true
++body:             |
++  ; CHECK-LABEL: name: other_values
++  ; CHECK: bb.0:
++  ; CHECK-NEXT:   successors: %bb.1(0x40000000), %bb.2(0x40000000)
++  ; CHECK-NEXT:   liveins: $a, $x, $rc2, $rc3
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   dead $c = CMPImag8 renamable $x, renamable $rc2, implicit-def dead $c, implicit-def $z
++  ; CHECK-NEXT:   BR %bb.2, killed $z, 0
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.1:
++  ; CHECK-NEXT:   renamable $a = LDImm 1
++  ; CHECK-NEXT:   RTS implicit killed $a
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.2:
++  ; CHECK-NEXT:   successors: %bb.3(0x40000000), %bb.1(0x40000000)
++  ; CHECK-NEXT:   liveins: $x, $rc3
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT:   renamable $c = CMPImag8 killed renamable $x, killed renamable $rc3
++  ; CHECK-NEXT:   BR %bb.1, killed renamable $c, 0
++  ; CHECK-NEXT: {{  $}}
++  ; CHECK-NEXT: bb.3:
++  ; CHECK-NEXT:   renamable $a = LDImm 0
++  ; CHECK-NEXT:   RTS implicit killed $a
++  bb.0:
++    successors: %bb.1, %bb.3
++    liveins: $a, $x, $rc2, $rc3
++
++    dead $c = CMPImag8 renamable $x, renamable $rc2, implicit-def dead $c, implicit-def $z
++    BR %bb.3, killed $z, 0
++
++  bb.1:
++    renamable $a = LDImm 1
++    RTS implicit killed $a
++
++  bb.3:
++    successors: %bb.4, %bb.1
++    liveins: $x, $rc3
++
++    renamable $c = CMPImag8 killed renamable $x, killed renamable $rc3
++    BR %bb.1, killed renamable $c, 0
++
++  bb.4:
++    renamable $a = LDImm 0
++    RTS implicit killed $a
++...
